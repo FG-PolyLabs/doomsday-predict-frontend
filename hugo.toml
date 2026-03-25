@@ -1,0 +1,15 @@
+baseURL = "/"
+languageCode = "en-us"
+title = "Doomsday Predict"
+theme = "public"
+
+[params]
+  description = "Live probability tracking for world events — powered by Polymarket data."
+
+  [params.github.data]
+    repo = "FG-PolyLabs/doomsday-predict-data"
+  [params.gcs.data]
+    bucket = "fg-polylabs-doomsday"
+
+[markup.goldmark.renderer]
+  unsafe = true
