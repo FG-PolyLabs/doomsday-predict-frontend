@@ -1,0 +1,398 @@
+{{ define "main" }}
+<div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
+  <div class="d-flex align-items-center gap-3">
+    <h2 class="h5 mb-0 fw-semibold">{{ .Title }}</h2>
+    <span id="source-badge" class="badge bg-warning text-dark d-none"></span>
+  </div>
+  <div class="d-flex align-items-center gap-2 flex-wrap">
+    <div class="btn-group btn-group-sm" role="group" aria-label="Data source">
+      <button type="button" class="btn btn-outline-secondary" id="btn-src-github" onclick="setSource('github')"
+        data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-title="Load from GitHub data repo (last exported snapshot)">
+        <i class="bi bi-github me-1"></i>GitHub
+      </button>
+      <button type="button" class="btn btn-outline-secondary" id="btn-src-gcs" onclick="setSource('gcs')"
+        data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-title="Load from Google Cloud Storage (last exported snapshot)">
+        <i class="bi bi-cloud me-1"></i>GCS
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- Filters -->
+<div class="card shadow-sm border-0 mb-3 d-none" id="filters-card">
+  <div class="card-body py-3">
+    <div class="row g-2 align-items-end">
+      <div class="col-sm">
+        <label class="form-label small fw-medium mb-1" for="filter-market">Market</label>
+        <select class="form-select form-select-sm" id="filter-market">
+          <option value="">— select a market —</option>
+        </select>
+      </div>
+      <div class="col-sm-auto">
+        <label class="form-label small fw-medium mb-1" for="filter-date-from">From</label>
+        <input type="date" class="form-control form-control-sm" id="filter-date-from">
+      </div>
+      <div class="col-sm-auto">
+        <label class="form-label small fw-medium mb-1" for="filter-date-to">To</label>
+        <input type="date" class="form-control form-control-sm" id="filter-date-to">
+      </div>
+      <div class="col-sm-auto">
+        <label class="form-label small fw-medium mb-1 d-block">&nbsp;</label>
+        <button class="btn btn-primary btn-sm" onclick="queryPrices()"
+          data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-title="Fetch snapshots for the selected market and date range">
+          <i class="bi bi-search me-1"></i>Query
+        </button>
+      </div>
+      <div class="col-sm-auto ms-auto d-flex align-items-end gap-2">
+        <div class="form-check form-switch mb-1">
+          <input class="form-check-input" type="checkbox" role="switch" id="view-toggle" checked onchange="toggleView()">
+          <label class="form-check-label small" for="view-toggle" id="view-label">Chart</label>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Index loading spinner -->
+<div id="index-loading" class="text-center py-5 d-none">
+  <div class="spinner-border text-primary" role="status"></div>
+  <p class="text-muted small mt-2">Loading markets…</p>
+</div>
+
+<!-- Query loading spinner -->
+<div id="query-loading" class="text-center py-5 d-none">
+  <div class="spinner-border text-primary" role="status"></div>
+</div>
+
+<!-- Prompt to pick a market -->
+<div id="pick-prompt" class="text-center py-5 d-none">
+  <i class="bi bi-graph-up fs-1 text-muted"></i>
+  <p class="text-muted mt-2">Select a market above and click Query.</p>
+</div>
+
+<!-- Empty state -->
+<div id="empty-state" class="text-center py-5 d-none">
+  <i class="bi bi-inbox fs-1 text-muted"></i>
+  <p class="text-muted mt-2">No snapshots found for this market / date range.</p>
+</div>
+
+<!-- Chart -->
+<div class="card shadow-sm border-0 d-none" id="chart-card">
+  <div class="card-body">
+    <canvas id="prices-chart" style="max-height:480px"></canvas>
+  </div>
+</div>
+
+<!-- Table -->
+<div class="card shadow-sm border-0 d-none" id="table-card">
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0 small">
+        <thead class="table-light">
+          <tr>
+            <th class="ps-3">Market</th>
+            <th>Question</th>
+            <th>Snapshot Time</th>
+            <th>YES %</th>
+            <th>NO %</th>
+            <th>Expiry</th>
+          </tr>
+        </thead>
+        <tbody id="prices-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{{ end }}
+
+{{ define "page-scripts" }}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+<script>
+  // 'auto' = cascade GitHub → GCS; explicit = user locked a source.
+  let currentSource = 'auto';
+  let pricesChart   = null;
+  let chartMode     = true;
+  let lastSnapshots = [];
+
+  const LINE_COLORS = [
+    '#0d6efd','#dc3545','#198754','#fd7e14','#6f42c1',
+    '#20c997','#ffc107','#0dcaf0','#6610f2','#d63384',
+  ];
+
+  // --- source selection ---
+
+  function setSource(source) {
+    currentSource = source;
+    ['github', 'gcs'].forEach(s => {
+      document.getElementById(`btn-src-${s}`).classList.toggle('active', s === source);
+    });
+    const badge = document.getElementById('source-badge');
+    badge.classList.add('d-none');
+    loadIndex().then(() => {
+      if (document.getElementById('filter-market').value) queryPrices();
+    });
+  }
+
+  function setBadge(source) {
+    const labels = { github: 'GitHub', gcs: 'GCS' };
+    const badge = document.getElementById('source-badge');
+    badge.textContent = `from ${labels[source] || source}`;
+    badge.classList.remove('d-none');
+  }
+
+  function markSourceButton(source) {
+    ['github', 'gcs'].forEach(s => {
+      document.getElementById(`btn-src-${s}`).classList.toggle('active', s === source);
+    });
+  }
+
+  // --- index loading (populates the market dropdown) ---
+
+  async function loadIndex() {
+    document.getElementById('filters-card').classList.add('d-none');
+    document.getElementById('index-loading').classList.remove('d-none');
+    document.getElementById('pick-prompt').classList.add('d-none');
+
+    try {
+      let events, resolvedSource;
+
+      const tryStatic = async (src) => {
+        const data = src === 'github'
+          ? await loadFromGitHub('index.json')
+          : await loadFromGCS('index.json');
+        return (data.events || []).map(e => ({ event_slug: e.event_slug, event_title: e.event_title, category: e.category }));
+      };
+
+      if (currentSource === 'github') {
+        events = await tryStatic('github');
+        resolvedSource = 'github';
+      } else if (currentSource === 'gcs') {
+        events = await tryStatic('gcs');
+        resolvedSource = 'gcs';
+      } else {
+        // auto: GitHub → GCS
+        for (const src of ['github', 'gcs']) {
+          try { events = await tryStatic(src); resolvedSource = src; break; } catch (_) {}
+        }
+        if (!events) throw new Error('Could not load index from GitHub or GCS');
+        markSourceButton(resolvedSource);
+      }
+
+      setBadge(resolvedSource);
+      populateMarketDropdown(events);
+
+      document.getElementById('index-loading').classList.add('d-none');
+      document.getElementById('filters-card').classList.remove('d-none');
+      document.getElementById('pick-prompt').classList.remove('d-none');
+    } catch (e) {
+      document.getElementById('index-loading').classList.add('d-none');
+      showToast('Failed to load market list: ' + e.message, 'danger');
+    }
+  }
+
+  function populateMarketDropdown(events) {
+    const sel = document.getElementById('filter-market');
+    const prev = sel.value;
+    while (sel.options.length > 1) sel.remove(1);
+
+    const byCategory = {};
+    events.forEach(e => {
+      const cat = e.category || 'Other';
+      if (!byCategory[cat]) byCategory[cat] = [];
+      byCategory[cat].push(e);
+    });
+
+    Object.keys(byCategory).sort().forEach(cat => {
+      const grp = document.createElement('optgroup');
+      grp.label = cat;
+      byCategory[cat].forEach(e => {
+        const opt = document.createElement('option');
+        opt.value = e.event_slug;
+        opt.textContent = e.event_title;
+        grp.appendChild(opt);
+      });
+      sel.appendChild(grp);
+    });
+
+    if (prev) sel.value = prev;
+  }
+
+  // --- query ---
+
+  async function queryPrices() {
+    const slug     = document.getElementById('filter-market').value;
+    const dateFrom = document.getElementById('filter-date-from').value;
+    const dateTo   = document.getElementById('filter-date-to').value;
+
+    if (!slug) { showToast('Please select a market.', 'warning'); return; }
+
+    document.getElementById('pick-prompt').classList.add('d-none');
+    document.getElementById('empty-state').classList.add('d-none');
+    document.getElementById('chart-card').classList.add('d-none');
+    document.getElementById('table-card').classList.add('d-none');
+    document.getElementById('query-loading').classList.remove('d-none');
+
+    try {
+      let detail, resolvedSource = currentSource;
+
+      const tryStaticEvent = async (src) => {
+        const data = src === 'github'
+          ? await loadFromGitHub(`events/${slug}.json`)
+          : await loadFromGCS(`events/${slug}.json`);
+        return normalizeDetail(data);
+      };
+
+      if (currentSource === 'github') {
+        detail = await tryStaticEvent('github');
+      } else if (currentSource === 'gcs') {
+        detail = await tryStaticEvent('gcs');
+      } else {
+        // auto: GitHub → GCS
+        for (const src of ['github', 'gcs']) {
+          try { detail = await tryStaticEvent(src); resolvedSource = src; break; } catch (_) {}
+        }
+        if (!detail) throw new Error('Could not load event data from GitHub or GCS');
+        markSourceButton(resolvedSource);
+        setBadge(resolvedSource);
+      }
+
+      let snapshots = detail.snapshots || [];
+
+      // Client-side date filter
+      if (dateFrom) snapshots = snapshots.filter(s => s.snapshot_timestamp >= dateFrom);
+      if (dateTo)   snapshots = snapshots.filter(s => s.snapshot_timestamp <= dateTo + 'T23:59:59Z');
+
+      document.getElementById('query-loading').classList.add('d-none');
+
+      if (snapshots.length === 0) {
+        document.getElementById('empty-state').classList.remove('d-none');
+        return;
+      }
+
+      lastSnapshots = snapshots;
+      renderChart(detail.event_title, snapshots);
+      renderTable(detail.event_title, snapshots);
+      document.getElementById('chart-card').classList.toggle('d-none', !chartMode);
+      document.getElementById('table-card').classList.toggle('d-none', chartMode);
+    } catch (e) {
+      document.getElementById('query-loading').classList.add('d-none');
+      showToast('Query failed: ' + e.message, 'danger');
+    }
+  }
+
+  function normalizeDetail(data) {
+    return {
+      event_slug:  data.event_slug,
+      event_title: data.event_title,
+      category:    data.category,
+      snapshots: (data.snapshots || []).map(s => ({
+        question:             s.question,
+        snapshot_timestamp:   s.snapshot_timestamp,
+        expiration_timestamp: s.expiration_timestamp || null,
+        yes_price:            s.yes_price,
+        no_price:             s.no_price,
+      })),
+    };
+  }
+
+  // --- view toggle ---
+
+  function toggleView() {
+    chartMode = document.getElementById('view-toggle').checked;
+    document.getElementById('view-label').textContent = chartMode ? 'Chart' : 'Table';
+    if (lastSnapshots.length === 0) return;
+    document.getElementById('chart-card').classList.toggle('d-none', !chartMode);
+    document.getElementById('table-card').classList.toggle('d-none', chartMode);
+  }
+
+  // --- chart ---
+
+  function renderChart(title, snapshots) {
+    const byQuestion = {};
+    snapshots.forEach(s => {
+      if (!byQuestion[s.question]) byQuestion[s.question] = [];
+      byQuestion[s.question].push({ x: s.snapshot_timestamp, y: +(s.yes_price * 100).toFixed(2) });
+    });
+
+    const questions = Object.keys(byQuestion).sort();
+    const datasets = questions.map((q, i) => ({
+      label: q,
+      data: byQuestion[q].sort((a, b) => a.x < b.x ? -1 : 1),
+      borderColor: LINE_COLORS[i % LINE_COLORS.length],
+      backgroundColor: 'transparent',
+      borderWidth: 2,
+      pointRadius: byQuestion[q].length > 60 ? 0 : 3,
+      tension: 0.3,
+    }));
+
+    if (pricesChart) pricesChart.destroy();
+
+    pricesChart = new Chart(document.getElementById('prices-chart'), {
+      type: 'line',
+      data: { datasets },
+      options: {
+        responsive: true,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          title: { display: !!title, text: title, font: { size: 14 } },
+          legend: { position: 'top' },
+          tooltip: {
+            callbacks: {
+              label: ctx => `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}%`,
+            },
+          },
+        },
+        scales: {
+          x: {
+            type: 'time',
+            time: {
+              tooltipFormat: 'MMM d, HH:mm',
+              displayFormats: { hour: 'MMM d HH:mm', day: 'MMM d', month: 'MMM yyyy' },
+            },
+            title: { display: true, text: 'Snapshot Time (UTC)' },
+          },
+          y: {
+            min: 0,
+            max: 100,
+            title: { display: true, text: 'YES %' },
+            ticks: { callback: v => v + '%' },
+          },
+        },
+      },
+    });
+  }
+
+  // --- table ---
+
+  function renderTable(title, snapshots) {
+    document.getElementById('prices-tbody').innerHTML = snapshots.map(s => `
+      <tr>
+        <td class="ps-3 fw-medium small">${escHtml(title)}</td>
+        <td>${escHtml(s.question)}</td>
+        <td class="text-muted font-monospace" style="font-size:0.8em">${escHtml(s.snapshot_timestamp)}</td>
+        <td><span class="badge bg-success">${(s.yes_price * 100).toFixed(1)}%</span></td>
+        <td><span class="badge bg-danger">${(s.no_price * 100).toFixed(1)}%</span></td>
+        <td class="text-muted small">${s.expiration_timestamp ? escHtml(s.expiration_timestamp.slice(0, 10)) : '—'}</td>
+      </tr>
+    `).join('');
+  }
+
+  function escHtml(str) {
+    const d = document.createElement('div');
+    d.appendChild(document.createTextNode(String(str)));
+    return d.innerHTML;
+  }
+
+  // --- init ---
+
+  document.addEventListener('DOMContentLoaded', () => {
+    // Default date range: last 30 days
+    const today    = new Date().toISOString().split('T')[0];
+    const monthAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    document.getElementById('filter-date-from').value = monthAgo;
+    document.getElementById('filter-date-to').value   = today;
+    loadIndex();
+  });
+</script>
+{{ end }}
